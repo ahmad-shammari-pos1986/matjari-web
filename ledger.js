@@ -16,7 +16,37 @@ const Ledger = {
   },
   cents(value){const n=InventoryData.number(value),result=Math.round(n*100);if(!Number.isFinite(n)||n<0||!Number.isSafeInteger(result))throw Error('أدخل مبلغاً صحيحاً غير سالب.');return result;},
   add(a,b){const result=a+b;if(!Number.isSafeInteger(result))throw Error('المبلغ يتجاوز الحد المدعوم.');return result;},
-  customerDelta(t){return ['credit_sale','opening_debt'].includes(t.type)?t.totalCents:t.type==='debt_payment'?-t.totalCents:['sale_void','sale_return'].includes(t.type)&&t.originalType==='credit_sale'?-t.totalCents:0;},
+  customerDelta(t){return ['credit_sale','opening_debt','customer_refund'].includes(t.type)?t.totalCents:t.type==='debt_payment'?-t.totalCents:['sale_void','sale_return'].includes(t.type)&&t.originalType==='credit_sale'?-t.totalCents:0;},
+  refundAvailable(data,sourceId){
+    const source=data.transactions.find(t=>t.id===sourceId);
+    if(!source||!['sale_void','sale_return'].includes(source.type)||source.originalType!=='credit_sale')return 0;
+    let balance=0,created=0;
+    const own=data.transactions.filter(t=>t.customerId===source.customerId).slice().sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));
+    for(const t of own){const before=balance;balance=this.add(balance,this.customerDelta(t));if(t.id===sourceId){created=Math.max(0,-balance)-Math.max(0,-before);break;}}
+    const refunded=data.transactions.filter(t=>t.type==='customer_refund'&&t.originalId===sourceId).reduce((sum,t)=>this.add(sum,t.totalCents),0);
+    return Math.max(0,Math.min(source.totalCents,created)-refunded);
+  },
+  refund(data,{sourceId,amount,id,at,confirmed,notes}){
+    if(confirmed!==true)throw Error('أكد تسليم المبلغ نقداً للزبون قبل تسجيله.');
+    if(!id||data.transactions.some(t=>t.id===id))throw Error('رد المبلغ مسجّل مسبقاً.');
+    const source=data.transactions.find(t=>t.id===sourceId),available=this.refundAvailable(data,sourceId),totalCents=this.cents(amount);
+    if(!source||totalCents<=0||totalCents>available)throw Error('مبلغ الرد يتجاوز الرصيد الناتج عن هذا الإلغاء أو الإرجاع.');
+    const customer=data.customers.find(c=>c.id===source.customerId);if(!customer||customer.archived)throw Error('الزبون غير متاح.');
+    const latest=data.transactions.filter(t=>t.customerId===customer.id).reduce((max,t)=>Math.max(max,Date.parse(t.at)),0);
+    if(!Number.isFinite(Date.parse(at))||Date.parse(at)<latest)throw Error('تاريخ تسجيل رد المبلغ يسبق آخر حركة للزبون.');
+    const next=structuredClone(data);next.transactions.push({id,type:'customer_refund',originalId:sourceId,at,customerId:customer.id,customerName:customer.name,totalCents,costCents:0,profitCents:0,lines:[],confirmed:true,notes:String(notes||'').trim().slice(0,2000),isDemo:!!source.isDemo});return next;
+  },
+  validateRefunds(data){
+    if(!data.transactions.some(t=>t.type==='customer_refund'))return;
+    const history={...data,transactions:[]};
+    for(const t of data.transactions.slice().sort((a,b)=>Date.parse(a.at)-Date.parse(b.at))){
+      if(t.type==='customer_refund'){
+        if(typeof t.notes!=='string'||t.notes.length>2000||t.confirmed!==true||t.costCents!==0||t.profitCents!==0||!Array.isArray(t.lines)||t.lines.length||t.customerId!==history.transactions.find(x=>x.id===t.originalId)?.customerId)throw Error('سجل رد المبلغ غير صحيح.');
+        this.refund(history,{sourceId:t.originalId,amount:t.totalCents/100,id:t.id,at:t.at,confirmed:true,notes:t.notes});
+      }
+      history.transactions.push(t);
+    }
+  },
   balance(data,id){return data.transactions.filter(t=>t.customerId===id).reduce((sum,t)=>this.add(sum,this.customerDelta(t)),0);},
   debtDay(at){const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Baghdad',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(at));return ['year','month','day'].map(k=>parts.find(p=>p.type===k).value).join('-');},
   openingDate(day,at){if(typeof day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(day)||!Number.isFinite(Date.parse(day+'T00:00:00Z'))||new Date(day+'T00:00:00Z').toISOString().slice(0,10)!==day||!Number.isFinite(Date.parse(at))||day>this.debtDay(at))throw Error('اختار تاريخ دين صحيح، مو بالمستقبل.');return day;},
@@ -30,7 +60,7 @@ const Ledger = {
   aging(data,customerId,now=new Date()){
     const nowMs=new Date(now).getTime(),today=this.debtDay(now),todayMs=Date.parse(today+'T00:00:00Z');
     const own=data.transactions.filter(t=>t.customerId===customerId&&Date.parse(t.at)<=nowMs),corrections=new Map();let paid=0,lastPaymentAt=null;
-    for(const t of own){if(t.type==='debt_payment'){paid=this.add(paid,t.totalCents);if(!lastPaymentAt||Date.parse(t.at)>Date.parse(lastPaymentAt))lastPaymentAt=t.at;}if(['sale_return','sale_void'].includes(t.type)&&t.originalType==='credit_sale')corrections.set(t.originalId,this.add(corrections.get(t.originalId)||0,t.totalCents));}
+    for(const t of own){if(t.type==='customer_refund')paid=this.add(paid,-t.totalCents);if(t.type==='debt_payment'){paid=this.add(paid,t.totalCents);if(!lastPaymentAt||Date.parse(t.at)>Date.parse(lastPaymentAt))lastPaymentAt=t.at;}if(['sale_return','sale_void'].includes(t.type)&&t.originalType==='credit_sale')corrections.set(t.originalId,this.add(corrections.get(t.originalId)||0,t.totalCents));}
     const lots=own.filter(t=>['credit_sale','opening_debt'].includes(t.type)).map(t=>({id:t.id,day:t.type==='opening_debt'?t.debtDate:this.debtDay(t.at),amount:Math.max(0,t.totalCents-(corrections.get(t.id)||0)),at:t.at})).sort((a,b)=>a.day.localeCompare(b.day)||a.at.localeCompare(b.at)||a.id.localeCompare(b.id));
     let overdueCents=0,oldestDate=null,ageDays=0;
     for(const lot of lots){const used=Math.min(paid,lot.amount);paid-=used;const remaining=lot.amount-used;if(!remaining)continue;const age=Math.max(0,Math.floor((todayMs-Date.parse(lot.day+'T00:00:00Z'))/86400000));if(!oldestDate){oldestDate=lot.day;ageDays=age;}if(age>=30)overdueCents=this.add(overdueCents,remaining);}
